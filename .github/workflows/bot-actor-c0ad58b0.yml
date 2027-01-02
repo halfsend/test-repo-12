@@ -1,0 +1,143 @@
+# Behaviour-test bot actor (pkg/behaviourtest/steps/bot_actors.go).
+# Pushed to a temporary branch of the leased test repository; scenario
+# cleanup deletes the branch.
+name: bot-actor-c0ad58b0
+
+on:
+  push:
+    branches: ['behaviour/bot-actor-c0ad58b0']
+
+permissions: {}
+
+jobs:
+  act:
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Act as the role bot
+        env:
+          MINT_URL: ${{ vars.FULLSEND_MINT_URL }}
+          ROLE: 'coder'
+          REPO: 'halfsend/test-repo-12'
+          REPO_NAME: 'test-repo-12'
+          ISSUE: '1'
+          ACTION: 'review'
+          VALUE: 'Behaviour test review.'
+        run: |
+          set -euo pipefail
+          token=''
+
+          # usable_token VALUE succeeds for a non-empty token made only of
+          # characters that appear in OIDC JWTs and GitHub installation
+          # tokens. Anything else (whitespace, control characters, "%"
+          # escapes, ":") could smuggle a workflow command into add-mask.
+          token_re='^[A-Za-z0-9._~+/=-]+$'
+          usable_token() {
+            [[ -n "$1" && "$1" =~ ${token_re} ]]
+          }
+
+          revoke_token() {
+            local attempt code
+            [[ -n "${token}" ]] || return 0
+            for attempt in 1 2 3; do
+              code="$(curl -sS --connect-timeout 10 --max-time 20 -o /dev/null -w '%{http_code}' -X DELETE \
+                -H "Authorization: Bearer ${token}" \
+                -H "Accept: application/vnd.github+json" \
+                "${GITHUB_API_URL}/installation/token")" || code=000
+              if [[ "${code}" == 204 ]]; then
+                token=''
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}" || true; revoke_token || true' EXIT
+
+          # fetch STEP OUT CURL_ARGS... runs one request with the response
+          # body in OUT and prints STEP's HTTP status, so a failed exchange
+          # names the request that failed. A failed request also prints the
+          # error field of its JSON body, reduced to safe characters. A
+          # successful body holds a token and is never printed.
+          fetch() {
+            local step="$1" out="$2" code rc=0 detail
+            shift 2
+            code="$(curl -sS --fail-with-body -o "${out}" -w '%{http_code}' "$@")" || rc=$?
+            [[ "${code}" =~ ^[0-9]{3}$ ]] || code=000
+            echo "${step}: HTTP ${code}"
+            if [[ "${rc}" -ne 0 || "${code}" != 2?? ]]; then
+              detail="$(jq -r '(.error // .message // empty) | tostring' "${out}" 2>/dev/null \
+                | tr -cd 'A-Za-z0-9 ._-' | cut -c1-200)" || detail=''
+              echo "${step} failed (curl exit ${rc}): ${detail:-no error detail}"
+              return 1
+            fi
+          }
+
+          if [[ -z "${MINT_URL}" ]]; then
+            echo "FULLSEND_MINT_URL is not set on the repository"
+            exit 1
+          fi
+          # The mint is https, or plain http on this runner's loopback, as
+          # fullsend's mint client allows.
+          mint_proto='=https'
+          loopback_re='^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$)'
+          if [[ "${MINT_URL}" =~ ${loopback_re} ]]; then
+            mint_proto='=http'
+          elif [[ "${MINT_URL}" != https://* ]]; then
+            echo "FULLSEND_MINT_URL must start with https:// (or http:// on loopback)"
+            exit 1
+          fi
+          fetch "OIDC token request" "${work}/oidc.json" --retry 3 --retry-delay 2 --retry-all-errors \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=fullsend-mint"
+          oidc_token="$(jq -r '.value // empty' "${work}/oidc.json" 2>/dev/null)" || oidc_token=''
+          rm -f "${work}/oidc.json"
+          if ! usable_token "${oidc_token}"; then
+            echo "the OIDC token response is not a usable token"
+            exit 1
+          fi
+          echo "::add-mask::${oidc_token}"
+
+          request="$(jq -nc --arg role "${ROLE}" --arg repo "${REPO_NAME}" \
+            '{role: $role, level: "write", repos: [$repo]}')"
+          fetch "mint token request" "${work}/mint.json" --proto "${mint_proto}" --retry 2 --retry-delay 2 \
+            -H "Authorization: Bearer ${oidc_token}" \
+            -H "Content-Type: application/json" \
+            -d "${request}" \
+            "${MINT_URL%/}/v1/token"
+          minted="$(jq -r '.token // empty' "${work}/mint.json" 2>/dev/null)" || minted=''
+          rm -f "${work}/mint.json"
+          if ! usable_token "${minted}"; then
+            echo "the mint token response is not a usable token"
+            exit 1
+          fi
+          echo "::add-mask::${minted}"
+          token="${minted}"
+
+          case "${ACTION}" in
+            comment)
+              url="${GITHUB_API_URL}/repos/${REPO}/issues/${ISSUE}/comments"
+              payload="$(jq -nc --arg body "${VALUE}" '{body: $body}')"
+              ;;
+            label)
+              url="${GITHUB_API_URL}/repos/${REPO}/issues/${ISSUE}/labels"
+              payload="$(jq -nc --arg label "${VALUE}" '{labels: [$label]}')"
+              ;;
+            review)
+              url="${GITHUB_API_URL}/repos/${REPO}/pulls/${ISSUE}/reviews"
+              payload="$(jq -nc --arg body "${VALUE}" '{event: "COMMENT", body: $body}')"
+              ;;
+            *)
+              echo "unknown action ${ACTION}"
+              exit 1
+              ;;
+          esac
+          fetch "GitHub ${ACTION} request" "${work}/action.json" -X POST \
+            -H "Authorization: Bearer ${token}" \
+            -H "Accept: application/vnd.github+json" \
+            -d "${payload}" \
+            "${url}"
+          revoke_token
